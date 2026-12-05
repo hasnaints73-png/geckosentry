@@ -1,36 +1,44 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# GeckoSentry — Zero-Hallucination Solana AI Agents (CoinGecko MCP)
 
-## Getting Started
+**Built for [Long Tail: AI Agents with CoinGecko Data](https://superteam.fun/earn/listing/long-tail-ai-agents-with-coingecko-data) on Superteam Earn.**
 
-First, run the development server:
+GeckoSentry is an autonomous Solana agent workbench wired directly to **CoinGecko's official MCP Server** (`https://mcp.api.coingecko.com/mcp` / `https://mcp.pro-api.coingecko.com/mcp`), CoinGecko On-Chain Solana APIs, and **Solana Mainnet RPC**. Every single number emitted by every agent carries a **clickable Evidence Proof Chip (`#E1`–`#E5`)** that opens the exact raw upstream JSON payload and UTC timestamp — guaranteeing **0% hallucinated figures**.
+
+---
+
+## Three Autonomous Solana Agents in One Mission Control
+
+1. **`DD-01` — Token Due-Diligence Agent (`/api/agent/dd`)**
+   - Ingests any Solana ticker (`BONK`, `JUP`, `WIF`), SPL mint address, or pool address.
+   - Runs a 5-step verified tool pipeline: CoinGecko MCP SOL macro benchmark → On-Chain Pool Liquidity/Volume → 48h Hourly OHLCV volatility → 300-trade wallet-concentration wash audit → **Solana Mainnet RPC `getAccountInfo(jsonParsed)`** verification of `mintAuthority` and `freezeAuthority`.
+   - Outputs a scored verdict (`APPROVE / CAUTION / REJECT`), clickable evidence drawer, and 1-click downloadable Markdown DD Memo.
+
+2. **`MOVE-02` — "Why Did It Move?" Forensic Agent (`/api/agent/why-moved`)**
+   - Automatically detects top-moving trending Solana pools (or inspects any user-specified token).
+   - Correlates 1h/6h/24h price and volume acceleration with whale buy/sell clusters (including clickable **Solscan transaction proofs**) and live Solana sector rotation via **CoinGecko MCP `execute`**.
+
+3. **`TREASURY-03` — Squads / Solana Treasury Policy Agent (`/api/agent/treasury`)**
+   - Paste **any real Solana wallet or Squads Multisig vault** (or connect Phantom/Solflare in 1 click).
+   - Reads live SOL + SPL balances directly from **Solana Mainnet RPC** (`getBalance` + `getTokenAccountsByOwner`), prices every holding live via **CoinGecko MCP** and `/onchain/simple/networks/solana/token_price/{mints}`.
+   - Evaluates configurable risk policies (`Min Stablecoin Runway %`, `Max Single-Asset Cap %`), drafts deterministic rebalance swap orders, exports a **Squads v4 Multisig Proposal JSON**, and links directly to **Jupiter Aggregator** execution.
+
+---
+
+## CoinGecko MCP Server & Reusable Agent Skill
+
+- **Live JSON-RPC 2.0 Streamable HTTP MCP Client (`src/lib/mcp-client.ts`):** Establishes a real `mcp-session-id` session with `https://mcp.api.coingecko.com/mcp` (or `https://mcp.pro-api.coingecko.com/mcp` when `COINGECKO_API_TIER=pro`) and invokes CoinGecko's live `execute` tool.
+- **Included Agent Skill (`skills/geckosentry-solana/SKILL.md`):** Portable agent playbook documenting the exact zero-hallucination grounding workflow for Claude Code, Cursor, and Antigravity agents.
+- **Optional Gemini Grounded Synthesis (`src/lib/llm.ts`):** Drop a `GEMINI_API_KEY` into `.env.local` for live Gemini narrative synthesis strictly constrained to verified evidence JSON — or run out-of-the-box with the deterministic zero-hallucination engine.
+
+---
+
+## Local Setup
 
 ```bash
+npm install
+cp .env.example .env.local
+# Add COINGECKO_API_KEY in .env.local (never commit .env.local!)
 npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
 ```
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
-
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
-
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
-
-## Learn More
-
-To learn more about Next.js, take a look at the following resources:
-
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
-
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
-
-## Deploy on Vercel
-
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
-
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+*Data powered by [CoinGecko API](https://www.coingecko.com/en/api) & CoinGecko Official MCP Server.*

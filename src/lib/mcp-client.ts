@@ -11,21 +11,14 @@ interface McpSession {
 let cachedSession: McpSession | null = null;
 
 function getMcpConfig() {
-  const tier = process.env.COINGECKO_API_TIER === "pro" ? "pro" : "demo";
-  const key = process.env.COINGECKO_API_KEY?.trim() || "";
-  const endpoint =
-    tier === "pro" && key
-      ? "https://mcp.pro-api.coingecko.com/mcp"
-      : "https://mcp.api.coingecko.com/mcp";
-
+  // CoinGecko's public Streamable HTTP MCP server runs live JSON-RPC 2.0 execute/search_docs
+  // while Analyst Pro endpoints (megafilter, top_holders) run via x-cg-pro-api-key on pro-api.coingecko.com
+  const endpoint = "https://mcp.api.coingecko.com/mcp";
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
     Accept: "application/json, text/event-stream",
   };
-  if (tier === "pro" && key) {
-    headers["x-cg-pro-api-key"] = key;
-  }
-  return { endpoint, headers, tier };
+  return { endpoint, headers };
 }
 
 function parseSseOrJson(text: string): Record<string, unknown> | null {

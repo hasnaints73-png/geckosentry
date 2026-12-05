@@ -177,8 +177,8 @@ export async function runDueDiligenceAgent(query: string): Promise<DueDiligenceR
     evidenceId: "E2",
   });
 
-  // Step 3 & 4 & 5 in parallel: OHLCV, 300-Trade Wash Forensics, and Solana Mainnet RPC Mint Audit
-  const [ohlcvRes, tradesRes, rpcRes] = await Promise.all([
+  // Step 3, 4, 5, 6 in parallel: OHLCV, 300-Trade Wash Forensics, Solana Mainnet RPC Mint Audit, and Analyst Pro Top Holders
+  const [ohlcvRes, tradesRes, rpcRes, holdersRes] = await Promise.all([
     cgRestFetch<RawOhlcv>(
       `/onchain/networks/solana/pools/${pool.poolAddress}/ohlcv/hour?aggregate=1&limit=48`,
       90_000
@@ -188,6 +188,18 @@ export async function runDueDiligenceAgent(query: string): Promise<DueDiligenceR
       60_000
     ).catch(() => ({ data: { data: [] }, durationMs: 0, endpoint: "trades" })),
     inspectSolanaMintRpc(pool.baseAddress),
+    process.env.COINGECKO_API_TIER === "pro"
+      ? cgRestFetch<{
+          data?: {
+            attributes?: {
+              holders?: { rank?: number; address?: string; label?: string | null; percentage?: string; amount?: string }[];
+            };
+          };
+        }>(
+          `/onchain/networks/solana/tokens/${pool.baseAddress}/top_holders?holders=10`,
+          120_000
+        ).catch(() => null)
+      : Promise.resolve(null),
   ]);
 
   // Process OHLCV
@@ -313,6 +325,38 @@ export async function runDueDiligenceAgent(query: string): Promise<DueDiligenceR
     evidenceId: "E5",
   });
 
+  // Optional Step 6 (Unlocked on CoinGecko Analyst Pro tier): Top-10 On-Chain Holder Concentration
+  const topHoldersList = holdersRes?.data?.data?.attributes?.holders || [];
+  const top10HolderPct =
+    topHoldersList.length > 0
+      ? Math.round(
+          topHoldersList.reduce((s, h) => s + Number(h.percentage || 0), 0) * 10
+        ) / 10
+      : null;
+
+  if (holdersRes && topHoldersList.length > 0 && top10HolderPct !== null) {
+    evidence.push({
+      id: "E6",
+      label: "Top-10 Token Holder Concentration (CoinGecko Analyst Pro)",
+      transport: "CoinGecko API",
+      endpoint: holdersRes.endpoint,
+      timestamp: new Date().toISOString(),
+      durationMs: holdersRes.durationMs,
+      summary: `Top 10 wallets hold ${top10HolderPct}% of ${pool.baseSymbol} supply (#1 holder: ${Number(topHoldersList[0]?.percentage || 0).toFixed(1)}%)`,
+      rawPreview: topHoldersList.slice(0, 5),
+    });
+    trace.push({
+      step: 6,
+      title: "Audit Top-10 Holder Concentration (Analyst Pro)",
+      tool: "GET /onchain/.../top_holders",
+      transport: "CoinGecko API",
+      status: "verified",
+      durationMs: holdersRes.durationMs,
+      detail: `Top 10 holders control ${top10HolderPct}% of supply`,
+      evidenceId: "E6",
+    });
+  }
+
   // Compute transparent Risk Score (0-100, higher = safer)
   let score = 0;
   score += pool.reserveUsd >= 250_000 ? 30 : pool.reserveUsd >= 50_000 ? 22 : pool.reserveUsd >= 20_000 ? 14 : 5;
@@ -364,6 +408,16 @@ export async function runDueDiligenceAgent(query: string): Promise<DueDiligenceR
       severity: "neutral",
       evidenceIds: ["E1", "E2", "E3"],
     },
+    ...(top10HolderPct !== null
+      ? [
+          {
+            heading: "Top-10 Holder Concentration (Analyst Pro)",
+            text: `CoinGecko Analyst Pro on-chain holder analytics show the top 10 wallets hold ${top10HolderPct}% of ${pool.baseSymbol} supply (largest single holder: ${Number(topHoldersList[0]?.percentage || 0).toFixed(1)}%).`,
+            severity: (top10HolderPct <= 35 ? "positive" : top10HolderPct <= 60 ? "warning" : "critical") as CitedClaim["severity"],
+            evidenceIds: ["E6"],
+          },
+        ]
+      : []),
   ];
 
   const deterministicFallback = `${verdict} (${riskScore}/100): ${pool.poolName} on ${pool.dexName} trades at ${formatUsd(pool.priceUsd, false)} with ${formatUsd(pool.reserveUsd)} reserve and ${formatUsd(pool.volume24hUsd)} 24h volume [#E2]. Trade forensics score ${organicScore}/100 organic (Top-3 wallets: ${top3WalletSharePct}%) [#E4], and Solana RPC shows Mint ${rpcRes.mintRevoked ? "Revoked" : "Active"} / Freeze ${rpcRes.freezeRevoked ? "Revoked" : "Active"} [#E5].`;

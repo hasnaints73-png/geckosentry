@@ -20,7 +20,9 @@ GeckoSentry is an autonomous Solana agent workbench wired directly to **CoinGeck
 3. **`TREASURY-03` — Squads / Solana Treasury Policy Agent (`/api/agent/treasury`)**
    - Paste **any real Solana wallet or Squads Multisig vault** (or connect Phantom/Solflare in 1 click).
    - Reads live SOL + SPL balances directly from **Solana Mainnet RPC** (`getBalance` + `getTokenAccountsByOwner`), prices every holding live via **CoinGecko MCP** and `/onchain/simple/networks/solana/token_price/{mints}`.
-   - Evaluates configurable risk policies (`Min Stablecoin Runway %`, `Max Single-Asset Cap %`), drafts deterministic rebalance swap orders, exports a **Squads v4 Multisig Proposal JSON**, and links directly to **Jupiter Aggregator** execution.
+   - Evaluates configurable risk policies (`Min Stablecoin Runway %`, `Max Single-Asset Cap %`), fetches **live Jupiter Quote API routing (`lite-api.jup.ag/swap/v1/quote`)** with institutional TWAP tranche sizing, supports **cryptographic Phantom/Solflare Signer Attestation**, and exports a ready **Squads v4 Multisig Proposal JSON**.
+4. **Autonomous Natural-Language Command Router (`/api/agent/ask`)**
+   - Ask plain-English Solana questions (*"Is BONK safe?"*, *"Why did the top Solana token spike?"*, *"Audit Jupiter's vault against 35% stablecoin policy"*) — automatically dispatches the right CoinGecko MCP + Solana RPC + Jupiter agent pipeline.
 
 ---
 

@@ -54,6 +54,7 @@ const TREASURY_PRESETS = [
 
 interface SolanaWalletProvider {
   connect: () => Promise<{ publicKey: { toString(): string } }>;
+  signMessage?: (msg: Uint8Array, encoding?: string) => Promise<{ signature: Uint8Array }>;
 }
 
 declare global {
@@ -73,6 +74,19 @@ export function GeckoSentryApp({
   const [activeAgent, setActiveAgent] = useState<AgentTab>("dd");
   const [inspectEvidence, setInspectEvidence] = useState<EvidenceItem | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+
+  // Natural-language Autonomous Orchestrator state
+  const [askPrompt, setAskPrompt] = useState("");
+  const [askLoading, setAskLoading] = useState(false);
+  const [askRationale, setAskRationale] = useState<string | null>(null);
+  const [askError, setAskError] = useState<string | null>(null);
+
+  // Phantom cryptographic attestation on Squads v4 proposal
+  const [signedAttestation, setSignedAttestation] = useState<{
+    signer: string;
+    signatureHex: string;
+    signedAt: string;
+  } | null>(null);
 
   // Agent 1: Due Diligence state
   const [ddQuery, setDdQuery] = useState(initialDdReport?.target.poolAddress || "BONK");
@@ -98,6 +112,64 @@ export function GeckoSentryApp({
     navigator.clipboard.writeText(text);
     setCopiedId(id);
     setTimeout(() => setCopiedId(null), 2000);
+  }
+
+  async function runNaturalAsk(overridePrompt?: string) {
+    const p = (overridePrompt ?? askPrompt).trim();
+    if (!p) return;
+    if (overridePrompt) setAskPrompt(overridePrompt);
+    setAskLoading(true);
+    setAskError(null);
+    setAskRationale(null);
+    try {
+      const res = await fetch("/api/agent/ask", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ prompt: p }),
+      });
+      const json = await res.json();
+      if (!res.ok) throw new Error(json.error || "Autonomous agent execution failed");
+      setAskRationale(json.rationale || null);
+      if (json.routedAgent === "dd") {
+        setActiveAgent("dd");
+        setDdReport(json.report as DueDiligenceReport);
+        setDdQuery((json.report as DueDiligenceReport).target.poolName);
+      } else if (json.routedAgent === "move") {
+        setActiveAgent("move");
+        setMoveReport(json.report as WhyMovedReport);
+      } else if (json.routedAgent === "treasury") {
+        setActiveAgent("treasury");
+        setTreasuryReport(json.report as TreasuryPolicyReport);
+        setTreasuryWallet((json.report as TreasuryPolicyReport).walletAddress);
+        setSignedAttestation(null);
+      }
+    } catch (e) {
+      setAskError(e instanceof Error ? e.message : "Agent router failed");
+    } finally {
+      setAskLoading(false);
+    }
+  }
+
+  async function signSquadsAttestation() {
+    if (!treasuryReport) return;
+    const provider = window.solana || window.solflare;
+    if (!provider || !provider.signMessage) {
+      setTreasuryError("Install Phantom or Solflare to cryptographically sign the Squads v4 proposal.");
+      return;
+    }
+    try {
+      const conn = await provider.connect();
+      const signer = conn.publicKey.toString();
+      const signedAt = new Date().toISOString();
+      const payload = `GeckoSentry Squads v4 Policy Attestation\nVault: ${treasuryReport.walletAddress}\nNAV USD: ${treasuryReport.totalValueUsd}\nStatus: ${treasuryReport.overallStatus}\nTimestamp: ${signedAt}`;
+      const { signature } = await provider.signMessage(new TextEncoder().encode(payload), "utf8");
+      const signatureHex = Array.from(signature)
+        .map((b) => b.toString(16).padStart(2, "0"))
+        .join("");
+      setSignedAttestation({ signer, signatureHex, signedAt });
+    } catch {
+      setTreasuryError("Proposal signature cancelled in wallet.");
+    }
   }
 
   async function runDd(overrideQuery?: string) {
@@ -163,6 +235,7 @@ export function GeckoSentryApp({
       const json = await res.json();
       if (!res.ok) throw new Error(json.error || "Treasury Policy run failed");
       setTreasuryReport(json as TreasuryPolicyReport);
+      setSignedAttestation(null);
     } catch (e) {
       setTreasuryError(e instanceof Error ? e.message : "Agent error");
     } finally {
@@ -335,6 +408,76 @@ ${r.evidence.map((e) => `- **#${e.id}** (${e.transport} · ${e.endpoint}): ${e.s
       </header>
 
       <main className="mx-auto w-full max-w-7xl flex-1 px-4 py-6 sm:px-6 space-y-6">
+        {/* AUTONOMOUS NATURAL-LANGUAGE COMMAND BAR */}
+        <section className="rounded-xl border border-purple-500/30 bg-gradient-to-r from-[#0e101c] via-[#0b111c] to-[#0a131a] p-4 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 font-mono text-[11px] uppercase tracking-wider text-purple-300">
+              <Sparkles className="h-3.5 w-3.5 text-purple-400" />
+              Autonomous Natural-Language Agent Router (CoinGecko MCP + Solana RPC + Jupiter)
+            </div>
+            <span className="font-mono text-[10px] text-slate-500">
+              Auto-routes to DD-01, MOVE-02, or TREASURY-03
+            </span>
+          </div>
+
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              runNaturalAsk();
+            }}
+            className="flex flex-wrap gap-2"
+          >
+            <input
+              type="text"
+              value={askPrompt}
+              onChange={(e) => setAskPrompt(e.target.value)}
+              placeholder='Ask anything: e.g. "Is BONK safe?", "Why did the top Solana token move?", or "Audit Jupiter vault against 35% stablecoin policy"'
+              className="flex-1 min-w-[260px] rounded-lg border border-purple-500/30 bg-[#06090f] px-3.5 py-2.5 text-xs text-white placeholder:text-slate-500 focus:border-cyan-400 focus:outline-none"
+            />
+            <button
+              type="submit"
+              disabled={askLoading}
+              className="flex items-center gap-2 rounded-lg bg-purple-500 px-4 py-2.5 text-xs font-bold text-white hover:bg-purple-400 transition disabled:opacity-50"
+            >
+              {askLoading ? (
+                <Loader2 className="h-4 w-4 animate-spin" />
+              ) : (
+                <Sparkles className="h-4 w-4" />
+              )}
+              {askLoading ? "Dispatching Agent…" : "Ask GeckoSentry"}
+            </button>
+          </form>
+
+          <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+            <span className="font-mono text-slate-500">Try:</span>
+            {[
+              "Run full due diligence on BONK and verify Solana mint authority",
+              "Why did the top moving Solana token spike today?",
+              "Audit Solana Mega-Vault against 30% stablecoin runway policy",
+            ].map((sample) => (
+              <button
+                key={sample}
+                onClick={() => runNaturalAsk(sample)}
+                disabled={askLoading}
+                className="rounded-md border border-slate-800 bg-[#070b11] px-2.5 py-1 text-slate-300 hover:border-purple-500/50 hover:text-purple-200 transition"
+              >
+                “{sample}”
+              </button>
+            ))}
+          </div>
+
+          {askRationale && (
+            <div className="rounded-lg border border-cyan-500/30 bg-cyan-500/10 px-3 py-2 font-mono text-[11px] text-cyan-200">
+              ✓ Autonomous Dispatch: {askRationale}
+            </div>
+          )}
+          {askError && (
+            <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">
+              {askError}
+            </div>
+          )}
+        </section>
+
         {/* ================================================================ */}
         {/* AGENT 1: TOKEN DUE-DILIGENCE AGENT (DD-01) */}
         {/* ================================================================ */}
@@ -957,12 +1100,31 @@ ${r.evidence.map((e) => `- **#${e.id}** (${e.transport} · ${e.endpoint}): ${e.s
                         </div>
                       </div>
 
-                      <div className="flex gap-2">
+                      <div className="flex flex-wrap gap-2">
+                        <button
+                          onClick={signSquadsAttestation}
+                          className={`flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold transition ${
+                            signedAttestation
+                              ? "border-emerald-500/50 bg-emerald-500/15 text-emerald-300"
+                              : "border-purple-500/40 bg-purple-500/15 text-purple-200 hover:bg-purple-500/25"
+                          }`}
+                        >
+                          <ShieldCheck className="h-3.5 w-3.5" />
+                          {signedAttestation
+                            ? `Signed (${shortAddress(signedAttestation.signer)})`
+                            : "Sign Policy Attestation"}
+                        </button>
                         <button
                           onClick={() =>
                             copyText(
                               "squads",
-                              JSON.stringify(treasuryReport.squadsProposalJson, null, 2)
+                              JSON.stringify(
+                                signedAttestation
+                                  ? { ...treasuryReport.squadsProposalJson, solanaSignerAttestation: signedAttestation }
+                                  : treasuryReport.squadsProposalJson,
+                                null,
+                                2
+                              )
                             )
                           }
                           className="flex items-center gap-1.5 rounded-lg border border-slate-700 bg-[#070b11] px-3 py-1.5 text-xs text-slate-200 hover:border-cyan-500/50"
@@ -978,7 +1140,9 @@ ${r.evidence.map((e) => `- **#${e.id}** (${e.transport} · ${e.endpoint}): ${e.s
                           onClick={() =>
                             downloadJson(
                               `squads-v4-proposal-${treasuryReport.walletAddress.slice(0, 6)}.json`,
-                              treasuryReport.squadsProposalJson
+                              signedAttestation
+                                ? { ...treasuryReport.squadsProposalJson, solanaSignerAttestation: signedAttestation }
+                                : treasuryReport.squadsProposalJson
                             )
                           }
                           className="flex items-center gap-1.5 rounded-lg bg-cyan-400 px-3 py-1.5 text-xs font-bold text-slate-950 hover:bg-cyan-300"
@@ -1050,6 +1214,26 @@ ${r.evidence.map((e) => `- **#${e.id}** (${e.transport} · ${e.endpoint}): ${e.s
                                 {ord.toSymbol} ({formatUsd(ord.estimatedUsd)})
                               </div>
                               <p className="mt-1 text-xs text-amber-200/80">{ord.reason}</p>
+                              {ord.liveQuote && (
+                                <div className="mt-2 flex flex-wrap items-center gap-2 font-mono text-[11px]">
+                                  <span className="rounded bg-emerald-500/20 px-2 py-0.5 text-emerald-300">
+                                    Live Jupiter Quote: {ord.liveQuote.trancheInputUi} {ord.fromSymbol} → {formatUsd(ord.liveQuote.quotedOutUsdc)} USDC
+                                  </span>
+                                  <span className="rounded bg-slate-800 px-2 py-0.5 text-slate-200">
+                                    Impact {ord.liveQuote.priceImpactPct}%
+                                  </span>
+                                  {ord.liveQuote.routeLabels.length > 0 && (
+                                    <span className="rounded bg-cyan-500/15 px-2 py-0.5 text-cyan-300">
+                                      Route: {ord.liveQuote.routeLabels.slice(0, 3).join(" → ")}
+                                    </span>
+                                  )}
+                                  {ord.liveQuote.trancheCount > 1 && (
+                                    <span className="rounded bg-purple-500/20 px-2 py-0.5 text-purple-200">
+                                      TWAP: {ord.liveQuote.trancheCount.toLocaleString()} tranches
+                                    </span>
+                                  )}
+                                </div>
+                              )}
                             </div>
                             <a
                               href={ord.jupiterSwapUrl}
@@ -1126,7 +1310,13 @@ ${r.evidence.map((e) => `- **#${e.id}** (${e.transport} · ${e.endpoint}): ${e.s
                       Squads v4 Multisig Proposal Preview
                     </div>
                     <pre className="max-h-72 overflow-auto whitespace-pre-wrap break-all rounded-lg border border-slate-800 bg-[#05080c] p-3 font-mono text-[10px] text-cyan-200">
-                      {JSON.stringify(treasuryReport.squadsProposalJson, null, 2)}
+                      {JSON.stringify(
+                        signedAttestation
+                          ? { ...treasuryReport.squadsProposalJson, solanaSignerAttestation: signedAttestation }
+                          : treasuryReport.squadsProposalJson,
+                        null,
+                        2
+                      )}
                     </pre>
                   </div>
                 </div>

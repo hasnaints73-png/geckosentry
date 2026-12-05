@@ -132,6 +132,7 @@ export interface TreasuryHolding {
   mint: string;
   symbol: string;
   name: string;
+  decimals: number;
   balanceUi: number;
   priceUsd: number;
   valueUsd: number;
@@ -158,6 +159,14 @@ export interface RebalanceOrder {
   estimatedUsd: number;
   reason: string;
   jupiterSwapUrl: string;
+  liveQuote?: {
+    trancheInputUi: number;
+    trancheCount: number;
+    quotedOutUsdc: number;
+    priceImpactPct: number;
+    routeLabels: string[];
+    slippageBps: number;
+  } | null;
 }
 
 export interface TreasuryPolicyReport {

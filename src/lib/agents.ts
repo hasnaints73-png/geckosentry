@@ -28,6 +28,7 @@ import {
   USDC_MINT,
 } from "./solana-rpc";
 import { synthesizeGroundedSummary } from "./llm";
+import { fetchLiveJupiterQuote } from "./jupiter";
 import { formatAge, formatPct, formatUsd } from "./format";
 
 interface RawOhlcv {
@@ -868,6 +869,7 @@ export async function runTreasuryPolicyAgent(
       mint: SOL_MINT,
       symbol: "SOL",
       name: "Solana",
+      decimals: 9,
       balanceUi: onchain.solBalance,
       priceUsd: solPriceUsd,
       valueUsd: onchain.solBalance * solPriceUsd,
@@ -885,6 +887,7 @@ export async function runTreasuryPolicyAgent(
       mint: t.mint,
       symbol: known?.symbol || `${t.mint.slice(0, 4)}…`,
       name: known?.name || `SPL Token (${t.mint.slice(0, 6)}…)`,
+      decimals: t.decimals,
       balanceUi: t.balanceUi,
       priceUsd: pUsd,
       valueUsd,
@@ -978,6 +981,35 @@ export async function runTreasuryPolicyAgent(
     }
   }
 
+  // Fetch live Jupiter Quote API route for any drafted rebalance order (with institutional TWAP tranche sizing)
+  let liveQuoteEvidence: unknown = null;
+  let liveQuoteDurationMs = 2;
+  let liveQuoteEndpoint = "Deterministic Policy Engine → Squads v4 JSON";
+
+  if (rebalanceOrders.length > 0 && topVolatile) {
+    const ord = rebalanceOrders[0];
+    const q = await fetchLiveJupiterQuote({
+      inputMint: ord.fromMint,
+      outputMint: ord.toMint,
+      inputDecimals: topVolatile.decimals,
+      totalAmountUi: ord.amountUi,
+      estimatedTotalUsd: ord.estimatedUsd,
+    });
+    if (q) {
+      ord.liveQuote = {
+        trancheInputUi: q.trancheInputUi,
+        trancheCount: q.trancheCount,
+        quotedOutUsdc: q.quotedOutUsdc,
+        priceImpactPct: q.priceImpactPct,
+        routeLabels: q.routeLabels,
+        slippageBps: q.slippageBps,
+      };
+      liveQuoteEvidence = q.rawPreview;
+      liveQuoteDurationMs = q.durationMs;
+      liveQuoteEndpoint = `${q.endpoint} (Jupiter Live Quote API)`;
+    }
+  }
+
   const breachCount = policyChecks.filter((p) => p.status === "BREACH").length;
   const overallStatus: TreasuryPolicyReport["overallStatus"] =
     breachCount === 0 ? "COMPLIANT" : breachCount === 1 ? "ACTION REQUIRED" : "CRITICAL BREACH";
@@ -987,7 +1019,7 @@ export async function runTreasuryPolicyAgent(
     generatedBy: "GeckoSentry Treasury Agent (TREASURY-03)",
     generatedAt: new Date().toISOString(),
     vaultAddress: cleanWallet,
-    dataAttribution: "Powered by CoinGecko API + Solana Mainnet RPC",
+    dataAttribution: "Powered by CoinGecko API + Solana Mainnet RPC + Jupiter Quote API",
     policyEvaluated: policy,
     navSnapshotUsd: Math.round(totalValueUsd * 100) / 100,
     proposedInstructions: rebalanceOrders.map((o, idx) => ({
@@ -998,28 +1030,41 @@ export async function runTreasuryPolicyAgent(
       outputMint: o.toMint,
       inputAmountUi: o.amountUi,
       estimatedValueUsd: o.estimatedUsd,
+      jupiterLiveQuote: o.liveQuote || null,
       memo: o.reason,
     })),
   };
 
   evidence.push({
     id: "E4",
-    label: "Squads v4 Rebalance Proposal Payload",
+    label: liveQuoteEvidence
+      ? "Live Jupiter Swap Route & Squads v4 Proposal"
+      : "Squads v4 Rebalance Proposal Payload",
     transport: "Jupiter Quote",
-    endpoint: "Deterministic Policy Engine → Squads v4 JSON + Jupiter v6 Route",
+    endpoint: liveQuoteEndpoint,
     timestamp: new Date().toISOString(),
-    durationMs: 2,
-    summary: `Evaluated ${policyChecks.length} rules (${breachCount} breaches) → Drafted ${rebalanceOrders.length} executable rebalance order(s)`,
-    rawPreview: squadsProposalJson,
+    durationMs: liveQuoteDurationMs,
+    summary:
+      rebalanceOrders[0]?.liveQuote
+        ? `Live Jupiter Quote: ${rebalanceOrders[0].liveQuote.trancheInputUi} ${rebalanceOrders[0].fromSymbol} → ${formatUsd(rebalanceOrders[0].liveQuote.quotedOutUsdc)} USDC (${rebalanceOrders[0].liveQuote.priceImpactPct}% impact via ${rebalanceOrders[0].liveQuote.routeLabels.join(" → ") || "Solana AMMs"}${rebalanceOrders[0].liveQuote.trancheCount > 1 ? `, ${rebalanceOrders[0].liveQuote.trancheCount} TWAP tranches` : ""})`
+        : `Evaluated ${policyChecks.length} rules (${breachCount} breaches) → Drafted ${rebalanceOrders.length} executable rebalance order(s)`,
+    rawPreview: liveQuoteEvidence
+      ? { jupiterLiveQuote: liveQuoteEvidence, squadsProposalJson }
+      : squadsProposalJson,
   });
   trace.push({
     step: 4,
-    title: "Evaluate Risk Policy & Draft Squads v4 Proposal",
-    tool: "Treasury Policy Engine",
+    title: liveQuoteEvidence
+      ? "Fetch Live Jupiter Route Quote & Draft Squads v4 Proposal"
+      : "Evaluate Risk Policy & Draft Squads v4 Proposal",
+    tool: liveQuoteEvidence ? "GET lite-api.jup.ag/swap/v1/quote" : "Treasury Policy Engine",
     transport: "Jupiter Quote",
     status: "verified",
-    durationMs: 2,
-    detail: `${overallStatus} • ${breachCount} policy breach(es) • ${rebalanceOrders.length} swap proposal(s)`,
+    durationMs: liveQuoteDurationMs,
+    detail:
+      rebalanceOrders[0]?.liveQuote
+        ? `${rebalanceOrders[0].liveQuote.routeLabels.slice(0, 2).join(" + ") || "Jupiter"} • ${rebalanceOrders[0].liveQuote.priceImpactPct}% impact • ${rebalanceOrders[0].liveQuote.trancheCount} tranche(s)`
+        : `${overallStatus} • ${breachCount} policy breach(es) • ${rebalanceOrders.length} swap proposal(s)`,
     evidenceId: "E4",
   });
 

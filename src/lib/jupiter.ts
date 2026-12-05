@@ -1,3 +1,5 @@
+import { isValidBase58SolanaAddress, sanitizeUntrustedMetadata } from "./security";
+
 export interface LiveJupiterQuote {
   endpoint: string;
   inputMint: string;
@@ -25,6 +27,16 @@ interface JupiterRawResponse {
   }[];
 }
 
+function toAtomicBigIntString(amountUi: number, decimals: number): string | null {
+  if (!Number.isFinite(amountUi) || amountUi <= 0) return null;
+  if (!Number.isInteger(decimals) || decimals < 0 || decimals > 18) return null;
+  const fixed = amountUi.toFixed(decimals);
+  const [intPart, fracPart = ""] = fixed.split(".");
+  const digits = `${intPart}${fracPart.padEnd(decimals, "0")}`.replace(/^0+/, "") || "0";
+  const bi = BigInt(digits);
+  return bi > BigInt(0) ? bi.toString() : null;
+}
+
 export async function fetchLiveJupiterQuote(params: {
   inputMint: string;
   outputMint: string;
@@ -33,7 +45,17 @@ export async function fetchLiveJupiterQuote(params: {
   estimatedTotalUsd: number;
 }): Promise<LiveJupiterQuote | null> {
   const started = Date.now();
-  if (params.totalAmountUi <= 0 || params.inputMint === params.outputMint) return null;
+  if (
+    !Number.isFinite(params.totalAmountUi) ||
+    !Number.isFinite(params.estimatedTotalUsd) ||
+    params.totalAmountUi <= 0 ||
+    params.estimatedTotalUsd <= 0 ||
+    params.inputMint === params.outputMint ||
+    !isValidBase58SolanaAddress(params.inputMint) ||
+    !isValidBase58SolanaAddress(params.outputMint)
+  ) {
+    return null;
+  }
 
   // Institutional TWAP sizing: cap single-swap quote tranche at ~$25,000 so AMM routing reflects realistic execution
   let trancheCount = 1;
@@ -43,14 +65,12 @@ export async function fetchLiveJupiterQuote(params: {
     trancheInputUi = params.totalAmountUi / trancheCount;
   }
 
-  const atomicAmount = Math.max(
-    1,
-    Math.floor(trancheInputUi * Math.pow(10, Math.min(9, params.inputDecimals)))
-  );
+  const atomicAmountStr = toAtomicBigIntString(trancheInputUi, params.inputDecimals);
+  if (!atomicAmountStr) return null;
 
   const query = `inputMint=${encodeURIComponent(params.inputMint)}&outputMint=${encodeURIComponent(
     params.outputMint
-  )}&amount=${atomicAmount}&slippageBps=50`;
+  )}&amount=${atomicAmountStr}&slippageBps=50`;
 
   const endpoints = [
     `https://lite-api.jup.ag/swap/v1/quote?${query}`,
@@ -67,15 +87,14 @@ export async function fetchLiveJupiterQuote(params: {
       const json = (await res.json()) as JupiterRawResponse;
       if (!json.outAmount) continue;
 
-      // USDC output has 6 decimals
       const quotedOutUsdc = Math.round((Number(json.outAmount) / 1e6) * 100) / 100;
       const priceImpactPct =
         Math.round(Math.abs(Number(json.priceImpactPct || 0)) * 10000) / 100;
       const routeLabels = Array.from(
         new Set(
           (json.routePlan || [])
-            .map((r) => r.swapInfo?.label)
-            .filter((x): x is string => Boolean(x))
+            .map((r) => sanitizeUntrustedMetadata(r.swapInfo?.label, 32))
+            .filter(Boolean)
         )
       );
 

@@ -1,9 +1,31 @@
+import {
+  isValidBase58SolanaAddress,
+  SafeUserError,
+  sanitizeUntrustedMetadata,
+} from "./security";
+
 interface CacheEntry<T> {
   value: T;
+  fetchedAt: number;
   expiresAt: number;
 }
 
+const MAX_CACHE_ENTRIES = 200;
+const MAX_STALE_MS = 300_000; // Hard 5-minute ceiling on stale-on-error fallback
 const cache = new Map<string, CacheEntry<unknown>>();
+
+function pruneCache(now: number) {
+  for (const [k, entry] of cache.entries()) {
+    if (now - entry.fetchedAt > MAX_STALE_MS) {
+      cache.delete(k);
+    }
+  }
+  while (cache.size >= MAX_CACHE_ENTRIES) {
+    const oldestKey = cache.keys().next().value;
+    if (!oldestKey) break;
+    cache.delete(oldestKey);
+  }
+}
 
 export function getCgRestConfig() {
   const tier = process.env.COINGECKO_API_TIER === "pro" ? "pro" : "demo";
@@ -19,33 +41,87 @@ export function getCgRestConfig() {
 
 export async function cgRestFetch<T>(
   path: string,
-  ttlMs = 60_000
-): Promise<{ data: T; durationMs: number; endpoint: string }> {
+  ttlMs = 60_000,
+  options?: { skipCacheIfEmptyData?: boolean }
+): Promise<{
+  data: T;
+  durationMs: number;
+  endpoint: string;
+  stale: boolean;
+  fetchedAt: string;
+}> {
   const started = Date.now();
   const { tier, baseUrl, headers } = getCgRestConfig();
   const cacheKey = `${tier}:${path}`;
+  const now = Date.now();
   const hit = cache.get(cacheKey);
-  if (hit && hit.expiresAt > Date.now()) {
-    return { data: hit.value as T, durationMs: Date.now() - started, endpoint: path };
+
+  if (hit && hit.expiresAt > now) {
+    // Refresh LRU order on hit
+    cache.delete(cacheKey);
+    cache.set(cacheKey, hit);
+    return {
+      data: hit.value as T,
+      durationMs: Date.now() - started,
+      endpoint: path,
+      stale: false,
+      fetchedAt: new Date(hit.fetchedAt).toISOString(),
+    };
+  }
+
+  // Delete entries older than MAX_STALE_MS immediately
+  const usableStale = hit && now - hit.fetchedAt <= MAX_STALE_MS ? hit : null;
+  if (hit && !usableStale) {
+    cache.delete(cacheKey);
   }
 
   const res = await fetch(`${baseUrl}${path}`, {
     headers,
     cache: "no-store",
+    redirect: "error",
     signal: AbortSignal.timeout(12_000),
   });
 
   if (!res.ok) {
-    if (hit) {
-      return { data: hit.value as T, durationMs: Date.now() - started, endpoint: path };
+    if (usableStale) {
+      return {
+        data: usableStale.value as T,
+        durationMs: Date.now() - started,
+        endpoint: path,
+        stale: true,
+        fetchedAt: new Date(usableStale.fetchedAt).toISOString(),
+      };
     }
-    const text = await res.text();
-    throw new Error(`CoinGecko ${res.status} on ${path}: ${text.slice(0, 160)}`);
+    throw new Error(`Upstream CoinGecko HTTP ${res.status}`);
   }
 
   const data = (await res.json()) as T;
-  cache.set(cacheKey, { value: data, expiresAt: Date.now() + ttlMs });
-  return { data, durationMs: Date.now() - started, endpoint: path };
+  const rawDataField =
+    typeof data === "object" && data !== null && "data" in data
+      ? (data as Record<string, unknown>).data
+      : undefined;
+  const isEmptyArrayData =
+    Boolean(options?.skipCacheIfEmptyData) &&
+    Array.isArray(rawDataField) &&
+    rawDataField.length === 0;
+
+  const fetchedAtMs = Date.now();
+  if (!isEmptyArrayData && cacheKey.length <= 256) {
+    pruneCache(fetchedAtMs);
+    cache.set(cacheKey, {
+      value: data,
+      fetchedAt: fetchedAtMs,
+      expiresAt: fetchedAtMs + ttlMs,
+    });
+  }
+
+  return {
+    data,
+    durationMs: Date.now() - started,
+    endpoint: path,
+    stale: false,
+    fetchedAt: new Date(fetchedAtMs).toISOString(),
+  };
 }
 
 export interface RawIncluded {
@@ -123,11 +199,25 @@ export function normalizeRawPool(raw: RawPool, included: RawIncluded[] = []): Re
   const baseInc = incMap.get(baseId)?.attributes;
   const dexInc = incMap.get(dexId)?.attributes;
 
-  const baseSymbol = baseInc?.symbol || (a.name || "TOKEN").split("/")[0].trim();
-  const baseName = baseInc?.name || baseSymbol;
-  const baseAddress = baseInc?.address || baseId.replace(/^solana_/, "");
+  const baseSymbol =
+    sanitizeUntrustedMetadata(
+      baseInc?.symbol || (a.name || "TOKEN").split("/")[0].trim(),
+      18
+    ) || "TOKEN";
+  const baseName = sanitizeUntrustedMetadata(baseInc?.name || baseSymbol, 36) || baseSymbol;
+  const rawBaseAddr = (baseInc?.address || baseId.replace(/^solana_/, "")).trim();
+  const baseAddress = isValidBase58SolanaAddress(rawBaseAddr) ? rawBaseAddr : "";
+
+  const rawPoolAddr = (a.address || raw.id.replace(/^solana_/, "")).trim();
+  const poolAddress = isValidBase58SolanaAddress(rawPoolAddr) ? rawPoolAddr : "";
+
   const dexName =
-    dexInc?.name || dexId.replace(/[-_]/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
+    sanitizeUntrustedMetadata(
+      dexInc?.name || dexId.replace(/[-_]/g, " ").replace(/\b\w/g, (c) => c.toUpperCase()),
+      32
+    ) || "Solana DEX";
+
+  const poolName = sanitizeUntrustedMetadata(a.name || `${baseSymbol} / SOL`, 42) || `${baseSymbol} / SOL`;
 
   const ageHours = a.pool_created_at
     ? Math.max(0, Math.round(((Date.now() - new Date(a.pool_created_at).getTime()) / 3_600_000) * 10) / 10)
@@ -139,8 +229,8 @@ export function normalizeRawPool(raw: RawPool, included: RawIncluded[] = []): Re
   const buyPressurePct = totalTx > 0 ? Math.round((buys24h / totalTx) * 1000) / 10 : 50;
 
   return {
-    poolAddress: a.address || raw.id.replace(/^solana_/, ""),
-    poolName: a.name || `${baseSymbol} / SOL`,
+    poolAddress,
+    poolName,
     baseSymbol,
     baseName,
     baseAddress,
@@ -171,11 +261,16 @@ export async function resolveSolanaPool(query: string): Promise<{
   pool: ResolvedPool;
   endpoint: string;
   durationMs: number;
+  stale: boolean;
+  fetchedAt: string;
 }> {
-  const cleaned = query.trim().replace(/^solana_/, "");
+  const cleaned = query.trim().replace(/^solana_/, "").slice(0, 80);
+  if (!cleaned) {
+    throw new SafeUserError("Provide a valid Solana ticker, mint address, or pool address.", 400);
+  }
 
   // 1. If it looks like a 32-44 char base58 Solana address, try direct pool lookup first
-  if (/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(cleaned)) {
+  if (isValidBase58SolanaAddress(cleaned)) {
     try {
       const direct = await cgRestFetch<{ data: RawPool; included?: RawIncluded[] }>(
         `/onchain/networks/solana/pools/${cleaned}?include=base_token,quote_token,dex`,
@@ -186,6 +281,8 @@ export async function resolveSolanaPool(query: string): Promise<{
           pool: normalizeRawPool(direct.data.data, direct.data.included),
           endpoint: direct.endpoint,
           durationMs: direct.durationMs,
+          stale: direct.stale,
+          fetchedAt: direct.fetchedAt,
         };
       }
     } catch {
@@ -195,13 +292,16 @@ export async function resolveSolanaPool(query: string): Promise<{
     try {
       const tokenPools = await cgRestFetch<{ data: RawPool[]; included?: RawIncluded[] }>(
         `/onchain/networks/solana/tokens/${cleaned}/pools?include=base_token,quote_token,dex&page=1`,
-        60_000
+        60_000,
+        { skipCacheIfEmptyData: true }
       );
       if (tokenPools.data?.data?.length) {
         return {
           pool: normalizeRawPool(tokenPools.data.data[0], tokenPools.data.included),
           endpoint: tokenPools.endpoint,
           durationMs: tokenPools.durationMs,
+          stale: tokenPools.stale,
+          fetchedAt: tokenPools.fetchedAt,
         };
       }
     } catch {
@@ -209,20 +309,26 @@ export async function resolveSolanaPool(query: string): Promise<{
     }
   }
 
-  // 2. Search pools by ticker/name on Solana
+  // 2. Search pools by ticker/name on Solana (skip caching empty search misses)
   const search = await cgRestFetch<{ data: RawPool[]; included?: RawIncluded[] }>(
     `/onchain/search/pools?query=${encodeURIComponent(cleaned)}&network=solana&include=base_token,quote_token,dex&page=1`,
-    60_000
+    60_000,
+    { skipCacheIfEmptyData: true }
   );
 
   const best = search.data?.data?.[0];
   if (!best) {
-    throw new Error(`No active Solana pool found for "${query}". Try a ticker (BONK, JUP, WIF) or Solana mint/pool address.`);
+    throw new SafeUserError(
+      `No active Solana pool found for "${sanitizeUntrustedMetadata(cleaned, 32)}". Try a ticker (BONK, JUP, WIF) or Solana mint/pool address.`,
+      404
+    );
   }
 
   return {
     pool: normalizeRawPool(best, search.data.included),
     endpoint: search.endpoint,
     durationMs: search.durationMs,
+    stale: search.stale,
+    fetchedAt: search.fetchedAt,
   };
 }

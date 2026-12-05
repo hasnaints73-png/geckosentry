@@ -81,9 +81,11 @@ export function GeckoSentryApp({
   const [askRationale, setAskRationale] = useState<string | null>(null);
   const [askError, setAskError] = useState<string | null>(null);
 
-  // Phantom cryptographic attestation on Squads v4 proposal
+  // Phantom cryptographic attestation bound via SHA-256 to full canonical Squads v4 proposal
   const [signedAttestation, setSignedAttestation] = useState<{
     signer: string;
+    proposalSha256: string;
+    signedPayload: string;
     signatureHex: string;
     signedAt: string;
   } | null>(null);
@@ -161,12 +163,51 @@ export function GeckoSentryApp({
       const conn = await provider.connect();
       const signer = conn.publicKey.toString();
       const signedAt = new Date().toISOString();
-      const payload = `GeckoSentry Squads v4 Policy Attestation\nVault: ${treasuryReport.walletAddress}\nNAV USD: ${treasuryReport.totalValueUsd}\nStatus: ${treasuryReport.overallStatus}\nTimestamp: ${signedAt}`;
-      const { signature } = await provider.signMessage(new TextEncoder().encode(payload), "utf8");
+
+      // Canonical deterministic JSON serialization so SHA-256 cryptographically binds policyEvaluated + proposedInstructions
+      const canonicalize = (val: unknown): unknown => {
+        if (Array.isArray(val)) return val.map(canonicalize);
+        if (val && typeof val === "object") {
+          return Object.keys(val as Record<string, unknown>)
+            .sort()
+            .reduce<Record<string, unknown>>((acc, k) => {
+              acc[k] = canonicalize((val as Record<string, unknown>)[k]);
+              return acc;
+            }, {});
+        }
+        return val;
+      };
+      const canonicalStr = JSON.stringify(canonicalize(treasuryReport.squadsProposalJson));
+      const hashBuf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(canonicalStr));
+      const proposalSha256 = Array.from(new Uint8Array(hashBuf))
+        .map((b) => b.toString(16).padStart(2, "0"))
+        .join("");
+
+      const firstOrder = treasuryReport.rebalanceOrders[0];
+      const orderSummary = firstOrder
+        ? `SWAP ${firstOrder.amountUi} ${firstOrder.fromSymbol} -> ${firstOrder.toSymbol} (${firstOrder.toMint})`
+        : "NO_SWAP_INSTRUCTIONS";
+      const nonce = crypto.randomUUID();
+      const signedPayload = [
+        "GeckoSentry Squads v4 Proposal Attestation",
+        `Domain: ${window.location.origin}`,
+        `Vault: ${treasuryReport.walletAddress}`,
+        `NAV USD: ${treasuryReport.totalValueUsd}`,
+        `Status: ${treasuryReport.overallStatus}`,
+        `Instructions (${treasuryReport.rebalanceOrders.length}): ${orderSummary}`,
+        `Proposal SHA-256: ${proposalSha256}`,
+        `Nonce: ${nonce}`,
+        `Timestamp: ${signedAt}`,
+      ].join("\n");
+
+      const { signature } = await provider.signMessage(
+        new TextEncoder().encode(signedPayload),
+        "utf8"
+      );
       const signatureHex = Array.from(signature)
         .map((b) => b.toString(16).padStart(2, "0"))
         .join("");
-      setSignedAttestation({ signer, signatureHex, signedAt });
+      setSignedAttestation({ signer, proposalSha256, signedPayload, signatureHex, signedAt });
     } catch {
       setTreasuryError("Proposal signature cancelled in wallet.");
     }
@@ -1236,9 +1277,13 @@ ${r.evidence.map((e) => `- **#${e.id}** (${e.transport} · ${e.endpoint}): ${e.s
                               )}
                             </div>
                             <a
-                              href={ord.jupiterSwapUrl}
+                              href={
+                                ord.jupiterSwapUrl.startsWith("https://jup.ag/swap/")
+                                  ? ord.jupiterSwapUrl
+                                  : "https://jup.ag/"
+                              }
                               target="_blank"
-                              rel="noreferrer"
+                              rel="noopener noreferrer"
                               className="flex items-center gap-1.5 rounded-lg bg-lime-400 px-3.5 py-2 text-xs font-bold text-slate-950 hover:bg-lime-300"
                             >
                               Execute on Jupiter <ExternalLink className="h-3.5 w-3.5" />

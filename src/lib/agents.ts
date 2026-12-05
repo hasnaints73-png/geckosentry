@@ -29,6 +29,7 @@ import {
 } from "./solana-rpc";
 import { synthesizeGroundedSummary } from "./llm";
 import { fetchLiveJupiterQuote } from "./jupiter";
+import { clampFiniteNumber, isValidBase58SolanaAddress, SafeUserError } from "./security";
 import { formatAge, formatPct, formatUsd } from "./format";
 
 interface RawOhlcv {
@@ -150,10 +151,11 @@ export async function runDueDiligenceAgent(query: string): Promise<DueDiligenceR
     label: `Solana Pool Telemetry (${pool.poolName})`,
     transport: "CoinGecko API",
     endpoint: resolved.endpoint,
-    timestamp: new Date().toISOString(),
+    timestamp: resolved.fetchedAt,
     durationMs: resolved.durationMs,
-    summary: `${pool.poolName} on ${pool.dexName}: Price ${formatUsd(pool.priceUsd, false)}, Reserve ${formatUsd(pool.reserveUsd)}, 24h Vol ${formatUsd(pool.volume24hUsd)}, Age ${formatAge(pool.ageHours)}, Buy Flow ${pool.buyPressurePct}%`,
+    summary: `${resolved.stale ? "[STALE CACHE] " : ""}${pool.poolName} on ${pool.dexName}: Price ${formatUsd(pool.priceUsd, false)}, Reserve ${formatUsd(pool.reserveUsd)}, 24h Vol ${formatUsd(pool.volume24hUsd)}, Age ${formatAge(pool.ageHours)}, Buy Flow ${pool.buyPressurePct}%`,
     rawPreview: {
+      staleCache: resolved.stale,
       poolAddress: pool.poolAddress,
       baseAddress: pool.baseAddress,
       dexName: pool.dexName,
@@ -171,7 +173,7 @@ export async function runDueDiligenceAgent(query: string): Promise<DueDiligenceR
     title: "Resolve Target Pool & Liquidity Profile",
     tool: "CoinGecko On-Chain Pool Lookup",
     transport: "CoinGecko API",
-    status: "verified",
+    status: resolved.stale ? "fallback" : "verified",
     durationMs: resolved.durationMs,
     detail: `Resolved ${pool.poolName} (${pool.dexName}) • Liq ${formatUsd(pool.reserveUsd)} • Vol ${formatUsd(pool.volume24hUsd)}`,
     evidenceId: "E2",
@@ -781,12 +783,17 @@ export async function runWhyMovedAgent(query?: string): Promise<WhyMovedReport> 
 // ============================================================================
 export async function runTreasuryPolicyAgent(
   walletAddress: string,
-  policy: TreasuryPolicyInput
+  rawPolicy: TreasuryPolicyInput
 ): Promise<TreasuryPolicyReport> {
   const cleanWallet = walletAddress.trim();
-  if (!/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(cleanWallet)) {
-    throw new Error("Please enter a valid base58 Solana wallet or Squads Vault address.");
+  if (!isValidBase58SolanaAddress(cleanWallet)) {
+    throw new SafeUserError("Please enter a valid base58 Solana wallet or Squads Vault address.", 400);
   }
+  const policy: TreasuryPolicyInput = {
+    minStablecoinPct: clampFiniteNumber(rawPolicy.minStablecoinPct, 30, 0, 100),
+    maxSingleAssetPct: clampFiniteNumber(rawPolicy.maxSingleAssetPct, 40, 1, 100),
+    minPoolLiquidityUsd: clampFiniteNumber(rawPolicy.minPoolLiquidityUsd, 25_000, 0, 1_000_000_000_000),
+  };
 
   const evidence: EvidenceItem[] = [];
   const trace: AgentTraceStep[] = [];
@@ -816,7 +823,7 @@ export async function runTreasuryPolicyAgent(
   });
 
   // Step 2: Fetch SOL price via CoinGecko MCP + SPL token prices via CoinGecko Onchain API
-  const splMints = onchain.splTokens.map((t) => t.mint);
+  const splMints = onchain.splTokens.map((t) => t.mint).filter(isValidBase58SolanaAddress);
   const [mcpSol, splPricesRes] = await Promise.all([
     callCoinGeckoMcpExecute(
       "async function run(client) { return await client.simple.price.get({ ids: 'solana', vs_currencies: 'usd', include_24hr_change: true }); }"
@@ -827,11 +834,19 @@ export async function runTreasuryPolicyAgent(
         }>(
           `/onchain/simple/networks/solana/token_price/${splMints.join(",")}`,
           60_000
-        ).catch(() => ({ data: { data: { attributes: { token_prices: {} } } }, durationMs: 0, endpoint: "token_price" }))
+        ).catch(() => ({
+          data: { data: { attributes: { token_prices: {} } } },
+          durationMs: 0,
+          endpoint: "token_price",
+          stale: true,
+          fetchedAt: new Date().toISOString(),
+        }))
       : Promise.resolve({
           data: { data: { attributes: { token_prices: {} } } },
           durationMs: 0,
           endpoint: "token_price",
+          stale: false,
+          fetchedAt: new Date().toISOString(),
         }),
   ]);
 
@@ -900,9 +915,9 @@ export async function runTreasuryPolicyAgent(
     label: "Live SPL Token USD Valuation (CoinGecko On-Chain)",
     transport: "CoinGecko API",
     endpoint: splPricesRes.endpoint,
-    timestamp: new Date().toISOString(),
+    timestamp: splPricesRes.fetchedAt,
     durationMs: splPricesRes.durationMs,
-    summary: `Priced ${Object.values(priceMap).filter(Boolean).length} of ${splMints.length} SPL mints directly via CoinGecko Solana on-chain price oracle`,
+    summary: `${splPricesRes.stale ? "[STALE/FALLBACK] " : ""}Priced ${Object.values(priceMap).filter(Boolean).length} of ${splMints.length} SPL mints directly via CoinGecko Solana on-chain price oracle`,
     rawPreview: priceMap,
   });
   trace.push({
@@ -910,7 +925,7 @@ export async function runTreasuryPolicyAgent(
     title: "Value All SPL Holdings via CoinGecko On-Chain Oracle",
     tool: "GET /onchain/simple/networks/solana/token_price",
     transport: "CoinGecko API",
-    status: "verified",
+    status: splPricesRes.stale ? "fallback" : "verified",
     durationMs: splPricesRes.durationMs,
     detail: `Priced ${Object.values(priceMap).filter(Boolean).length} SPL tokens`,
     evidenceId: "E3",
@@ -1018,7 +1033,8 @@ export async function runTreasuryPolicyAgent(
     topAssetPct > policy.maxSingleAssetPct &&
     topVolatile.priceUsd > 0
   ) {
-    const excessUsd = ((topAssetPct - policy.maxSingleAssetPct) / 100) * totalValueUsd;
+    const rawExcessUsd = ((topAssetPct - policy.maxSingleAssetPct) / 100) * totalValueUsd;
+    const excessUsd = Math.min(rawExcessUsd, topVolatile.valueUsd * 0.9);
     const amountUi = Math.round((excessUsd / topVolatile.priceUsd) * 10000) / 10000;
     if (amountUi > 0) {
       rebalanceOrders.push({

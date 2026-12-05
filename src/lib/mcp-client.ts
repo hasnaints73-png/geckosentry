@@ -1,4 +1,5 @@
 // Live JSON-RPC 2.0 Streamable HTTP client for CoinGecko's official MCP Server
+// Hardened with session-init mutex, monotonic JSON-RPC IDs, and strict response ID correlation.
 
 interface McpSession {
   endpoint: string;
@@ -9,10 +10,15 @@ interface McpSession {
 }
 
 let cachedSession: McpSession | null = null;
+let sessionInitPromise: Promise<McpSession | null> | null = null;
+let rpcIdCounter = 1;
+
+function nextRpcId(): number {
+  rpcIdCounter = (rpcIdCounter % 1_000_000_000) + 1;
+  return rpcIdCounter;
+}
 
 function getMcpConfig() {
-  // CoinGecko's public Streamable HTTP MCP server runs live JSON-RPC 2.0 execute/search_docs
-  // while Analyst Pro endpoints (megafilter, top_holders) run via x-cg-pro-api-key on pro-api.coingecko.com
   const endpoint = "https://mcp.api.coingecko.com/mcp";
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
@@ -21,25 +27,30 @@ function getMcpConfig() {
   return { endpoint, headers };
 }
 
-function parseSseOrJson(text: string): Record<string, unknown> | null {
+function parseSseOrJson(text: string, expectedId: number): Record<string, unknown> | null {
   const trimmed = text.trim();
   if (!trimmed) return null;
+
   if (trimmed.startsWith("{")) {
     try {
-      return JSON.parse(trimmed) as Record<string, unknown>;
+      const obj = JSON.parse(trimmed) as Record<string, unknown>;
+      return obj.id === expectedId && !obj.error ? obj : null;
     } catch {
       return null;
     }
   }
+
   const lines = trimmed.split("\n");
   for (let i = lines.length - 1; i >= 0; i--) {
     const line = lines[i].trim();
-    if (line.startsWith("data:")) {
-      try {
-        return JSON.parse(line.slice(5).trim()) as Record<string, unknown>;
-      } catch {
-        // continue
+    if (!line.startsWith("data:")) continue;
+    try {
+      const obj = JSON.parse(line.slice(5).trim()) as Record<string, unknown>;
+      if (obj.id === expectedId) {
+        return obj.error ? null : obj;
       }
+    } catch {
+      // skip non-JSON SSE frames
     }
   }
   return null;
@@ -49,45 +60,56 @@ export async function ensureMcpSession(): Promise<McpSession | null> {
   if (cachedSession && Date.now() - cachedSession.createdAt < 300_000) {
     return cachedSession;
   }
+  if (sessionInitPromise) {
+    return sessionInitPromise;
+  }
 
   const { endpoint, headers } = getMcpConfig();
-  try {
-    const initRes = await fetch(endpoint, {
-      method: "POST",
-      headers,
-      body: JSON.stringify({
-        jsonrpc: "2.0",
-        id: 1,
-        method: "initialize",
-        params: {
-          protocolVersion: "2024-11-05",
-          capabilities: {},
-          clientInfo: { name: "geckosentry-solana-agent", version: "1.0.0" },
-        },
-      }),
-      signal: AbortSignal.timeout(7000),
-    });
+  sessionInitPromise = (async () => {
+    try {
+      const initId = nextRpcId();
+      const initRes = await fetch(endpoint, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: initId,
+          method: "initialize",
+          params: {
+            protocolVersion: "2024-11-05",
+            capabilities: {},
+            clientInfo: { name: "geckosentry-solana-agent", version: "1.0.0" },
+          },
+        }),
+        signal: AbortSignal.timeout(7000),
+      });
 
-    if (!initRes.ok) return null;
-    const sessionId = initRes.headers.get("mcp-session-id");
-    const initParsed = parseSseOrJson(await initRes.text()) as {
-      result?: { serverInfo?: { name?: string; version?: string } };
-    } | null;
+      if (!initRes.ok) return null;
+      const sessionId = initRes.headers.get("mcp-session-id");
+      const initParsed = parseSseOrJson(await initRes.text(), initId) as {
+        result?: { serverInfo?: { name?: string; version?: string } };
+      } | null;
 
-    const serverName = initParsed?.result?.serverInfo?.name || "coingecko_mcp";
-    const serverVer = initParsed?.result?.serverInfo?.version || "live";
+      const serverName = initParsed?.result?.serverInfo?.name || "coingecko_mcp";
+      const serverVer = initParsed?.result?.serverInfo?.version || "live";
 
-    cachedSession = {
-      endpoint,
-      sessionId,
-      serverVersion: `${serverName}@${serverVer}`,
-      tools: ["execute", "search_docs"],
-      createdAt: Date.now(),
-    };
-    return cachedSession;
-  } catch {
-    return null;
-  }
+      const fresh: McpSession = {
+        endpoint,
+        sessionId,
+        serverVersion: `${serverName}@${serverVer}`,
+        tools: ["execute", "search_docs"],
+        createdAt: Date.now(),
+      };
+      cachedSession = fresh;
+      return fresh;
+    } catch {
+      return null;
+    } finally {
+      sessionInitPromise = null;
+    }
+  })();
+
+  return sessionInitPromise;
 }
 
 export async function callCoinGeckoMcpExecute(code: string): Promise<{
@@ -112,6 +134,7 @@ export async function callCoinGeckoMcpExecute(code: string): Promise<{
       };
     }
 
+    const reqId = nextRpcId();
     const reqHeaders: Record<string, string> = { ...headers };
     if (session.sessionId) {
       reqHeaders["mcp-session-id"] = session.sessionId;
@@ -122,7 +145,7 @@ export async function callCoinGeckoMcpExecute(code: string): Promise<{
       headers: reqHeaders,
       body: JSON.stringify({
         jsonrpc: "2.0",
-        id: Date.now(),
+        id: reqId,
         method: "tools/call",
         params: {
           name: "execute",
@@ -134,7 +157,9 @@ export async function callCoinGeckoMcpExecute(code: string): Promise<{
 
     const text = await res.text();
     if (!res.ok) {
-      cachedSession = null;
+      if (cachedSession === session) {
+        cachedSession = null;
+      }
       return {
         ok: false,
         endpoint,
@@ -144,7 +169,7 @@ export async function callCoinGeckoMcpExecute(code: string): Promise<{
       };
     }
 
-    const parsed = parseSseOrJson(text) as {
+    const parsed = parseSseOrJson(text, reqId) as {
       result?: { content?: { type: string; text?: string }[]; isError?: boolean };
     } | null;
 

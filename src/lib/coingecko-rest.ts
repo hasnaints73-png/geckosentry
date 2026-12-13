@@ -257,6 +257,21 @@ export function normalizeRawPool(raw: RawPool, included: RawIncluded[] = []): Re
   };
 }
 
+const CANONICAL_SOLANA_MINTS: Record<string, string> = {
+  BONK: "DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263",
+  JUP: "JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN",
+  JUPITER: "JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN",
+  WIF: "EKpQGSJtjMFqKZ9KQanSqYXRcF8fBopzLHYxdM65zcjm",
+  TRUMP: "6p6xgHyF7AeE6TZkSmFsko444wqoP15icUSqi2jfGiPN",
+  RAY: "4k3Dyjzvzp8eMZWUXbBCjEvwSkkk59S5iCNLY3QrkX6R",
+  PYTH: "HZ1JovNiVvGrGNiiYvEozEVgZ58xaU3RKwX8eACQBCt3",
+  PENGU: "2zMMhcVQEXDtdEjfvsFS7oL7H3oGuDXb9728759Fpump",
+  POPCAT: "7GCihgDB8fe6KNjn2MYtkzZcRjQy3t9GHdC8uHYmW2hr",
+  JTO: "jtojtomepa8beP8AuQc6eXt5FriJwfFMwQx2v2f9mCL",
+  ORCA: "orcaEKTdK7LKz57vaAYr9QeNsVEPfiu6QeMU1kektZE",
+  USDC: "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+};
+
 export async function resolveSolanaPool(query: string): Promise<{
   pool: ResolvedPool;
   endpoint: string;
@@ -264,10 +279,17 @@ export async function resolveSolanaPool(query: string): Promise<{
   stale: boolean;
   fetchedAt: string;
 }> {
-  const cleaned = query.trim().replace(/^solana_/, "").slice(0, 80);
-  if (!cleaned) {
+  const rawCleaned = query.trim().replace(/^solana_/, "").replace(/^\$+/, "").slice(0, 80);
+  if (!rawCleaned) {
     throw new SafeUserError("Provide a valid Solana ticker, mint address, or pool address.", 400);
   }
+  // Map canonical tickers (e.g. JUP -> JUPyiwr... instead of JupUSD) and common program-ID mixups
+  const upper = rawCleaned.toUpperCase();
+  const cleaned =
+    CANONICAL_SOLANA_MINTS[upper] ||
+    (rawCleaned.startsWith("JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZ")
+      ? CANONICAL_SOLANA_MINTS.JUP
+      : rawCleaned);
 
   // 1. If it looks like a 32-44 char base58 Solana address, try direct pool lookup first
   if (isValidBase58SolanaAddress(cleaned)) {

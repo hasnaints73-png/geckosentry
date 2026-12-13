@@ -10,9 +10,13 @@ const rateBuckets = new Map<string, RateBucket>();
 const MAX_RATE_KEYS = 2000;
 
 export function getClientIp(req: NextRequest): string {
+  const vercelIp = req.headers.get("x-vercel-forwarded-for");
+  if (vercelIp) return vercelIp.split(",")[0].trim().slice(0, 64);
+  const realIp = req.headers.get("x-real-ip");
+  if (realIp) return realIp.trim().slice(0, 64);
   const fwd = req.headers.get("x-forwarded-for");
   if (fwd) return fwd.split(",")[0].trim().slice(0, 64);
-  return req.headers.get("x-real-ip")?.trim().slice(0, 64) || "anonymous";
+  return "anonymous";
 }
 
 export function checkRateLimit(

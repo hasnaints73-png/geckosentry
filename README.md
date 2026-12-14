@@ -2,6 +2,11 @@
 
 **Built for [Long Tail: AI Agents with CoinGecko Data](https://superteam.fun/earn/listing/long-tail-ai-agents-with-coingecko-data) on Superteam Earn.**
 
+- **Live Agent Mission Control:** https://geckosentry.vercel.app/
+- **Reusable Agent Skill:** [`skills/geckosentry-solana/SKILL.md`](skills/geckosentry-solana/SKILL.md)
+- **Data Attribution:** Powered by [CoinGecko API](https://www.coingecko.com/en/api) & CoinGecko Official MCP Server (`https://mcp.api.coingecko.com/mcp`) + Solana Mainnet RPC + Jupiter Quote API
+- **Security:** Full 6-phase Cloudflare `security-audit` remediated (anti-hallucination Base58 prompt guard, bounded 8 KB JSON bodies, server-only API keys, CSP & HSTS headers)
+
 GeckoSentry is an autonomous Solana agent workbench wired directly to **CoinGecko's official MCP Server** (`https://mcp.api.coingecko.com/mcp` / `https://mcp.pro-api.coingecko.com/mcp`), CoinGecko On-Chain Solana APIs, and **Solana Mainnet RPC**. Every single number emitted by every agent carries a **clickable Evidence Proof Chip (`#E1`–`#E5`)** that opens the exact raw upstream JSON payload and UTC timestamp — guaranteeing **0% hallucinated figures**.
 
 ---
